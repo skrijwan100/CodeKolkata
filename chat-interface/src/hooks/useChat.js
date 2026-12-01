@@ -1,125 +1,133 @@
 import { useEffect, useRef, useState } from 'react'
-import { confirmChatAction, messageLimit, sendChat } from '../lib/api.js'
-
-const storageKey = 'nova.github-chat.v1'
-const emptyWorkspace = { activeId: null, threads: [] }
-
-function loadWorkspace() {
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(storageKey))
-    if (Array.isArray(saved?.threads)) return saved
-  } catch {
-    // Chat still works when browser storage is unavailable.
-  }
-  return emptyWorkspace
-}
-
-function makeMessage(role, text, toolCalls = []) {
-  return { id: crypto.randomUUID(), role, text, toolCalls }
-}
+import { chatAction, getConversation, listConversations, messageLimit, sendChat } from '../lib/api.js'
 
 export function useChat() {
-  const [workspace, setWorkspace] = useState(loadWorkspace)
-  const [activity, setActivity] = useState(null)
-  const inFlight = useRef(null)
-  const thread = workspace.threads.find(({ id }) => id === workspace.activeId)
+  const [threads, setThreads] = useState([])
+  const [thread, setThread] = useState(null)
+  const [next, setNext] = useState(null)
+  const [activity, setActivity] = useState({ kind: 'loading' })
+  const [error, setError] = useState('')
+  const pending = useRef(null)
+  const retryTurn = useRef(null)
+
+  function display(saved) {
+    setThread(saved)
+    setThreads(current => [{ id: saved.id, title: saved.title }, ...current.filter(row => row.id !== saved.id)])
+  }
 
   useEffect(() => {
-    try {
-      const threads = workspace.threads.map(({ id, messages }) => ({ id, messages }))
-      sessionStorage.setItem(storageKey, JSON.stringify({ activeId: workspace.activeId, threads }))
-    } catch {
-      // Conversations remain available in memory if storage is full or disabled.
+    const ctrl = new AbortController()
+    pending.current = ctrl
+    async function load() {
+      try {
+        const page = await listConversations(null, ctrl.signal)
+        if (ctrl.signal.aborted) return
+        setThreads(page.threads)
+        setNext(page.next)
+        if (page.threads.length) {
+          const data = await getConversation(page.threads[0].id, ctrl.signal)
+          if (!ctrl.signal.aborted) setThread(data.thread)
+        }
+      } catch (failure) {
+        if (!ctrl.signal.aborted) setError(failure.message)
+      } finally {
+        if (!ctrl.signal.aborted) { pending.current = null; setActivity(null) }
+      }
     }
-  }, [workspace])
+    void load()
+    return () => { ctrl.abort(); pending.current?.abort() }
+  }, [])
 
-  useEffect(() => () => inFlight.current?.abort(), [])
-
-  function updateThread(threadId, update) {
-    setWorkspace((current) => ({
-      ...current,
-      threads: current.threads.map((item) => item.id === threadId ? update(item) : item),
-    }))
-  }
-
-  function selectChat(activeId) {
-    setWorkspace((current) => ({ ...current, activeId }))
-  }
-
-  async function runRequest(threadId, kind, execute, retryMessageId) {
-    const controller = new AbortController()
-    inFlight.current = controller
-    setActivity({ threadId, kind })
-    updateThread(threadId, (item) => ({ ...item, error: null }))
-
+  async function request(kind, threadId, perform, onError) {
+    if (pending.current) return
+    const ctrl = new AbortController()
+    pending.current = ctrl
+    setActivity({ kind, threadId })
+    setError('')
     try {
-      const result = await execute(controller.signal)
-      if (controller.signal.aborted) return
-      if (result.status === 'confirmation_required' && result.confirmation?.id) {
-        updateThread(threadId, (item) => ({ ...item, proposal: result.confirmation }))
-      } else if (result.status === 'completed' && typeof result.reply === 'string') {
-        const reply = makeMessage('assistant', result.reply, result.toolCalls)
-        updateThread(threadId, (item) => ({
-          ...item,
-          proposal: null,
-          messages: [...item.messages, reply],
-        }))
-      } else {
-        throw new Error('The backend returned an unexpected chat response.')
+      await perform(ctrl.signal)
+    } catch (failure) {
+      if (!ctrl.signal.aborted) {
+        setError(failure.message)
+        await onError?.(failure, ctrl.signal)
       }
-    } catch (error) {
-      if (controller.signal.aborted) return
-      let message = error.message
-      if (kind === 'confirm' && ['NETWORK_ERROR', 'REQUEST_TIMEOUT', 'INVALID_RESPONSE', 'HTTP_ERROR', undefined].includes(error.code)) {
-        message = 'Could not verify whether GitHub applied the change. Check GitHub before trying again.'
-      }
-      updateThread(threadId, (item) => ({
-        ...item,
-        proposal: kind === 'confirm' ? null : item.proposal,
-        error: { message, retryMessageId },
-      }))
     } finally {
-      inFlight.current = null
-      if (!controller.signal.aborted) setActivity(null)
+      if (!ctrl.signal.aborted) { pending.current = null; setActivity(null) }
     }
+  }
+
+  function selectChat(id) {
+    if (pending.current) return
+    setError('')
+    const failed = retryTurn.current
+    if (failed && !failed.previous) {
+      if (id === failed.turn.threadId) return
+      setThreads(current => current.filter(item => item.id !== failed.turn.threadId))
+    }
+    retryTurn.current = null
+    if (!id) { setThread(null); return }
+    void request('loading', id, async signal => {
+      const data = await getConversation(id, signal)
+      if (!signal.aborted) setThread(data.thread)
+    })
+  }
+
+  function more() {
+    if (!next) return
+    void request('loading', null, async signal => {
+      const page = await listConversations(next, signal)
+      if (signal.aborted) return
+      setThreads(current => [...current, ...page.threads.filter(row => !current.some(item => item.id === row.id))])
+      setNext(page.next)
+    })
+  }
+
+  async function reconcile(id, signal) {
+    try {
+      const data = await getConversation(id, signal)
+      if (!signal.aborted) { display(data.thread); retryTurn.current = null }
+    } catch { /* Keep the original request error visible. */ }
+  }
+
+  function submit(turn, previous) {
+    const { threadId, messageId, message, label } = turn
+    const optimistic = { ...previous, id: threadId, title: previous?.title || label || message.slice(0, 100),
+      messages: [...(previous?.messages ?? []), { id: messageId, role: 'user', text: message, label }] }
+    display(optimistic)
+    void request('chat', threadId, async signal => {
+      const data = await sendChat(turn, signal)
+      if (!signal.aborted) { display(data.thread); retryTurn.current = null }
+    }, async (failure, signal) => {
+      if (failure.code === 'CHAT_CHANGED') {
+        await reconcile(threadId, signal)
+        return
+      }
+      retryTurn.current = { turn, previous }
+      setThread({ ...optimistic, error: { message: failure.message, retryMessageId: messageId } })
+      setError('')
+    })
   }
 
   function send(text, label) {
-    const value = text.trim()
-    if (!value || value.length > messageLimit || inFlight.current || thread?.proposal) return false
-
-    const threadId = thread?.id ?? crypto.randomUUID()
-    const history = thread?.messages ?? []
-    const message = makeMessage('user', value)
-    if (label) message.label = label
-    const nextThread = { id: threadId, messages: [...history, message] }
-    setWorkspace((current) => ({
-      activeId: threadId,
-      threads: [nextThread, ...current.threads.filter(({ id }) => id !== threadId)],
-    }))
-    void runRequest(threadId, 'chat', (signal) => sendChat(value, history, signal), message.id)
+    const message = text.trim()
+    if (!message || message.length > messageLimit || pending.current || thread?.proposal || retryTurn.current) return false
+    submit({ threadId: thread?.id || crypto.randomUUID(), messageId: crypto.randomUUID(), message,
+      label: label?.slice(0, 200), revision: thread?.revision ?? 0 }, thread)
     return true
   }
 
   function retry() {
-    if (inFlight.current || !thread?.error?.retryMessageId) return
-    const index = thread.messages.findIndex(({ id }) => id === thread.error.retryMessageId)
-    if (index === -1) return
-    const message = thread.messages[index]
-    const history = thread.messages.slice(0, index)
-    void runRequest(thread.id, 'chat', (signal) => sendChat(message.text, history, signal), message.id)
+    if (retryTurn.current && !pending.current) submit(retryTurn.current.turn, retryTurn.current.previous)
   }
 
-  function confirm() {
-    if (inFlight.current || !thread?.proposal) return
-    const { id } = thread.proposal
-    void runRequest(thread.id, 'confirm', (signal) => confirmChatAction(id, signal))
+  function resolveProposal(operation) {
+    if (!thread?.proposal) return
+    void request(operation, thread.id, async signal => {
+      const data = await chatAction(operation, thread.id, thread.proposal.id, signal)
+      if (!signal.aborted) display(data.thread)
+    }, async (_failure, signal) => reconcile(thread.id, signal))
   }
 
-  function cancel() {
-    if (inFlight.current || !thread?.proposal) return
-    updateThread(thread.id, (item) => ({ ...item, proposal: null }))
-  }
-
-  return { ...workspace, thread, activity, selectChat, send, retry, confirm, cancel }
+  return { threads, activeId: thread?.id, thread, activity, error, selectChat, next, more, send, retry,
+    confirm: () => resolveProposal('confirm'), cancel: () => resolveProposal('cancel') }
 }

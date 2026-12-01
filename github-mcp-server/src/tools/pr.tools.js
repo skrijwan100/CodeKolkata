@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { octokit } from "../config/github.js";
 
 function prResult(text, isError = false) {
   return { isError, content: [{ type: "text", text }] };
@@ -16,7 +15,7 @@ function githubErrorMessage(error) {
 function prError(error, repository, head, base) {
   const message = githubErrorMessage(error);
   if (error.status === 401) {
-    return "GitHub rejected the token. Check GITHUB_TOKEN in github-mcp-server/.env and restart the backend.";
+    return "GitHub rejected the token. Sign in with GitHub again to reconnect your account.";
   }
   if (error.status === 429 || (error.status === 403 && (
     error.response?.headers?.["x-ratelimit-remaining"] === "0" ||
@@ -39,7 +38,7 @@ function prError(error, repository, head, base) {
   return "Could not verify whether GitHub created the pull request. Check the repository's open pull requests before trying again.";
 }
 
-async function createPullRequest({ owner, repo, title, head, head_repo, base, body, draft }) {
+async function createPullRequest(octokit, { owner, repo, title, head, head_repo, base, body, draft }) {
   const repository = `${owner}/${repo}`;
   const source = head.split(":");
   const [sourceOwner, sourceBranch] = source.length === 1 ? [owner, source[0]] : source;
@@ -94,7 +93,7 @@ async function createPullRequest({ owner, repo, title, head, head_repo, base, bo
   }
 }
 
-export function registerPrTools(server) {
+export function registerPrTools(server, octokit) {
   server.tool(
     "create_pr",
     "Create a pull request into a GitHub repository from a pushed branch with new commits",
@@ -108,7 +107,7 @@ export function registerPrTools(server) {
       body: z.string().optional().describe("Optional Markdown description of your changes."),
       draft: z.boolean().default(false).describe("Choose Yes to open a draft pull request."),
     },
-    createPullRequest,
+    (args) => createPullRequest(octokit, args),
   );
 
   // 2. List all PRs

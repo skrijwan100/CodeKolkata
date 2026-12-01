@@ -26,4 +26,4 @@ Review the repository and branches in **Review GitHub change**, then click **Con
 - **No new commits** means the target branch already has the source changes, or your changes still need to be committed and pushed.
 - **Invalid branch** usually means a branch name is incorrect or the source branch only exists locally.
 - **An open PR already exists** means you can open the existing PR from the link Nova returns or find it under the target repository’s **Pull requests** tab.
-- **Access denied or repository not found** can mean the token lacks access to that repository. A fine-grained token needs **Pull requests: Read and write** for the target repository. Update `GITHUB_TOKEN` in `github-mcp-server/.env` if needed, then restart the backend. [GitHub’s pull request API documentation](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
+- **Access denied or repository not found** can mean the token lacks access to that repository. Sign in with the GitHub account that has write access and check whether the organization has approved Nova. [GitHub’s pull request API documentation](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)

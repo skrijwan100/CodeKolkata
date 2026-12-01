@@ -15,12 +15,7 @@ const starters = [
   { name: 'get_readme', icon: 'file', title: 'Read a README', description: 'Open a project’s documentation.' },
 ]
 
-function chatTitle(messages) {
-  const first = messages[0]
-  return first?.label || first?.text.split('\n')[0] || ''
-}
-
-function Sidebar({ threads, activeId, toolCount, onSelect, onNew, onTools, onClose }) {
+function Sidebar({ threads, activeId, toolCount, onSelect, onNew, onTools, onClose, user, onLogout, next, more, busy }) {
   return (
     <div className="sidebar">
       <div className="sidebar-header">
@@ -35,7 +30,7 @@ function Sidebar({ threads, activeId, toolCount, onSelect, onNew, onTools, onClo
         )}
       </div>
       <div className="sidebar-actions">
-        <button className="new-chat" type="button" onClick={onNew}>
+        <button className="new-chat" type="button" onClick={onNew} disabled={busy}>
           <Icon name="plus" size={20} /> New chat
         </button>
         <button className="tools-nav" type="button" onClick={onTools} aria-haspopup="dialog">
@@ -47,18 +42,20 @@ function Sidebar({ threads, activeId, toolCount, onSelect, onNew, onTools, onClo
         <h2>Conversations</h2>
         {threads.length === 0 ? <p>Start a chat to see it here.</p> : (
           <ul>
-            {threads.map(({ id, messages }) => (
+            {threads.map(({ id, title }) => (
               <li key={id}>
                 <button className="conversation-link" type="button"
                   aria-current={id === activeId ? 'true' : undefined}
-                  title={chatTitle(messages)} onClick={() => onSelect(id)}>
-                  <Icon name="chat" size={17} /><span>{chatTitle(messages)}</span>
+                  title={title} disabled={busy} onClick={() => onSelect(id)}>
+                  <Icon name="chat" size={17} /><span>{title}</span>
                 </button>
               </li>
             ))}
           </ul>
         )}
+        {next && <button className="tools-nav" disabled={busy} onClick={more}>Older conversations</button>}
       </nav>
+      <div className="sidebar-account"><span>@{user.login}</span><button className="button button--secondary" onClick={onLogout}>Sign out</button></div>
     </div>
   )
 }
@@ -67,13 +64,11 @@ function ConnectionStatus({ backend }) {
   let label = 'Checking connection'
   let state = 'waiting'
   if (!backend.checking) {
-    if (backend.health?.status === 'ok') {
+    if (backend.health?.status === 'ok' && !backend.toolsError) {
       label = 'MCP connected'
       state = 'connected'
     } else {
-      label = backend.health?.mcp === 'connected'
-        ? 'Gemini setup needed'
-        : backend.health ? 'MCP unavailable' : 'Backend offline'
+      label = backend.health ? 'MCP unavailable' : 'Backend offline'
       state = 'offline'
     }
   }
@@ -107,7 +102,7 @@ function Welcome({ tools, onStarter, disabled }) {
   )
 }
 
-export default function Home() {
+export default function Home({ user, onLogout, authError }) {
   const backend = useBackend()
   const chat = useChat()
   const [draft, setDraft] = useState('')
@@ -119,7 +114,7 @@ export default function Home() {
   const activeRequest = activity?.threadId === thread?.id ? activity : null
   const actionPending = Boolean(thread?.proposal)
   const busy = Boolean(activity)
-  const canSend = !busy && !actionPending
+  const canSend = !busy && !actionPending && !thread?.error?.retryMessageId
   const hasMessages = Boolean(thread?.messages.length)
 
   useLayoutEffect(() => {
@@ -168,6 +163,7 @@ export default function Home() {
   }
 
   const sidebarProps = {
+    user, onLogout, next: chat.next, more: chat.more, busy,
     threads: chat.threads,
     activeId: chat.activeId,
     toolCount: backend.tools.length,
@@ -201,6 +197,8 @@ export default function Home() {
           const { scrollHeight, clientHeight, scrollTop } = event.currentTarget
           stickToBottom.current = scrollHeight - clientHeight - scrollTop < 100
         }}>
+          {(authError || chat.error) && <p className="workspace-feedback" role="alert">{authError || chat.error}</p>}
+          {activity?.kind === 'loading' && <p className="workspace-feedback" role="status">Loading conversations…</p>}
           {hasMessages ? (
             <div className="chat-width transcript">
               <div role="log" aria-label="Chat messages" aria-live="polite">

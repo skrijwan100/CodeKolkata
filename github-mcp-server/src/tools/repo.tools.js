@@ -1,7 +1,6 @@
 import { z } from "zod";
-import { octokit } from "../config/github.js";
 
-export function registerRepoTools(server) {
+export function registerRepoTools(server, octokit) {
 
   // 1. Sob repo list dekha
   server.tool(

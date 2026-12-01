@@ -1,38 +1,34 @@
-
 import { once } from "node:events";
+import { access } from "node:fs/promises";
+import { join } from "node:path";
+import connectDB from "./db/db.js";
 import { createApp } from "./src/app.js";
 import { loadConfig } from "./src/config.js";
 import { createGeminiClient } from "./src/services/gemini.js";
-import { createMcpClient } from "./src/services/mcp.js";
 
-const config = loadConfig();
-const mcp = createMcpClient(config);
-const gemini = createGeminiClient(config);
-const app = createApp({ config, mcp, gemini });
-const server = app.listen(config.port, "127.0.0.1");
-
+let connection;
+let config;
 try {
+  config = loadConfig();
+  if (config.production) await access(join(config.frontendDir, "index.html"));
+  connection = await connectDB(config.mongoUri);
+  const app = createApp({ config, db: connection.db, gemini: createGeminiClient(config) });
+  const server = app.listen(config.port, config.host);
   await once(server, "listening");
-  console.log(`Backend listening at http://127.0.0.1:${config.port}`);
-} catch (error) {
-  console.error("Could not start the backend", error.code);
-  process.exitCode = 1;
-}
-
-if (server.listening) {
-  mcp.getTools().then(
-    (tools) => console.log(`Connected to GitHub MCP and discovered ${tools.length} tools`),
-    (error) => console.warn(error.message),
-  );
-
-  let shuttingDown = false;
+  console.log(`Nova listening on ${config.host}:${config.port}`);
+  let closing = false;
   async function shutdown() {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    await new Promise((resolve) => server.close(resolve));
-    await mcp.close();
+    if (closing) return;
+    closing = true;
+    await new Promise(resolve => server.close(resolve));
+    await connection.close();
   }
-
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
+} catch (error) {
+  // Connection and driver errors may contain credentials.
+  const reason = config ? "Check MongoDB connectivity, the frontend build and listener settings." : error.message;
+  console.error("Startup failed.", reason);
+  await connection?.close();
+  process.exitCode = 1;
 }

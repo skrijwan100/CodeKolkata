@@ -1,7 +1,6 @@
 import { z } from "zod";
-import { octokit } from "../config/github.js";
 
-export function registerReadmeTools(server) {
+export function registerReadmeTools(server, octokit) {
 
   // 1. Get README
   server.tool(

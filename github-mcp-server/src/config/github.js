@@ -1,7 +1,6 @@
 import { Octokit } from "@octokit/rest";
-import dotenv from "dotenv";
-dotenv.config();
 
-export const octokit = new Octokit({ 
-  auth: process.env.GITHUB_TOKEN 
-});
+export function createGithubClient(token, requestFetch = fetch) {
+  if (!token) throw new Error("GitHub authorization is required.");
+  return new Octokit({ auth: token, request: { timeout: 20_000, fetch: requestFetch }, log: { debug() {}, info() {}, warn() {}, error() {} } });
+}

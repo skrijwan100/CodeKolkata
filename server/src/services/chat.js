@@ -9,7 +9,6 @@ const maxToolRounds = 3;
 const maxParallelReads = 8;
 const maxToolText = 24_000;
 const confirmationTtl = 5 * 60_000;
-const maxPendingConfirmations = 100;
 
 function toGeminiContents(history, message) {
   const contents = [];
@@ -42,7 +41,6 @@ export function createChatService({ mcp, gemini }) {
   const ajv = new Ajv({ useDefaults: true, ownProperties: true });
   ajv.addFormat("uri", (value) => URL.canParse(value));
   const validations = new WeakMap();
-  const pending = new Map();
 
   async function listTools() {
     const tools = await mcp.getTools();
@@ -64,18 +62,9 @@ export function createChatService({ mcp, gemini }) {
     return validate(args) ? args : null;
   }
 
-  function proposeChange(name, args, origin, toolCalls) {
-    const now = Date.now();
-    for (const [id, action] of pending) {
-      if (action.expiresAt <= now) pending.delete(id);
-    }
-    if (pending.size >= maxPendingConfirmations) {
-      throw new HttpError(429, "TOO_MANY_CONFIRMATIONS", "Too many GitHub changes are awaiting confirmation.");
-    }
-
+  function proposeChange(name, args, toolCalls) {
     const id = randomUUID();
-    const expiresAt = now + confirmationTtl;
-    pending.set(id, { name, args, expiresAt, origin });
+    const expiresAt = Date.now() + confirmationTtl;
     return {
       status: "confirmation_required",
       reply: `Review and confirm the GitHub action ${name}.`,
@@ -84,7 +73,7 @@ export function createChatService({ mcp, gemini }) {
     };
   }
 
-  async function chat(message, history, origin, signal) {
+  async function chat(message, history, signal) {
     const tools = await listTools();
     const catalog = new Map(tools.map((tool) => [tool.name, tool]));
     const declarations = tools.map(({ name, description, inputSchema }) => ({
@@ -121,7 +110,7 @@ export function createChatService({ mcp, gemini }) {
       const changes = requests.filter(({ tool, args }) => tool?.requiresConfirmation && args);
       if (changes.length === 1) {
         const { call, args } = changes[0];
-        return proposeChange(call.name, args, origin, toolCalls);
+        return proposeChange(call.name, args, toolCalls);
       }
       if (changes.length > 1) {
         return { status: "completed", reply: "Please request one GitHub change at a time.", toolCalls };
@@ -145,23 +134,10 @@ export function createChatService({ mcp, gemini }) {
     }
   }
 
-  async function confirm(id, origin, signal) {
-    const action = pending.get(id);
-    if (!action || action.expiresAt <= Date.now() || action.origin !== origin) {
-      if (action?.expiresAt <= Date.now()) pending.delete(id);
-      throw new HttpError(404, "CONFIRMATION_NOT_FOUND", "This confirmation is unavailable or expired.");
-    }
-
-    // Consume the token before calling MCP so parallel requests cannot replay it.
-    pending.delete(id);
-    let result;
-    try {
-      result = await mcp.callTool(action.name, action.args, signal);
-    } catch {
-      throw new HttpError(502, "GITHUB_CHANGE_UNVERIFIED", "The GitHub change could not be verified. Check GitHub before retrying.");
-    }
+  async function confirm(name, args, signal) {
+    const result = await mcp.callTool(name, args, signal);
     const { ok, output } = toolOutput(result);
-    return { status: "completed", reply: output, toolCalls: [{ name: action.name, ok }] };
+    return { status: "completed", reply: output, toolCalls: [{ name, ok }] };
   }
 
   return { listTools, chat, confirm };

@@ -1,8 +1,6 @@
-const baseUrl = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '')
 export const messageLimit = 8000
-const historyLimit = 20
-const bodyLimit = 256 * 1024
-const encoder = new TextEncoder()
+let accountId
+export function setApiAccount(id) { accountId = id }
 
 class ApiError extends Error {
   constructor(message, code) {
@@ -11,16 +9,17 @@ class ApiError extends Error {
   }
 }
 
-async function request(path, { body, signal, acceptDegraded = false } = {}) {
+async function request(path, { body, signal } = {}) {
   const timeout = AbortSignal.timeout(body ? 100_000 : 15_000)
   const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout
   let response
   let data
 
   try {
-    response = await fetch(`${baseUrl}/api${path}`, {
+    response = await fetch(`/api${path}`, {
       method: body ? 'POST' : 'GET',
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      credentials: 'same-origin',
+      headers: { ...(body && { 'Content-Type': 'application/json' }), ...(accountId && { 'X-Workspace-Account': accountId }) },
       body: body ? JSON.stringify(body) : undefined,
       signal: deadline,
     })
@@ -38,7 +37,7 @@ async function request(path, { body, signal, acceptDegraded = false } = {}) {
     throw new ApiError('Could not reach the backend. Check that it is running and try again.', 'NETWORK_ERROR')
   }
 
-  if (acceptDegraded && response.status === 503 && data?.status === 'degraded') return data
+  if (response.status === 401 || data?.error?.code === 'ACCOUNT_CHANGED') window.dispatchEvent(new Event('nova-session-changed'))
   if (!response.ok) {
     const fallback = response.status >= 500 && !data
       ? 'Could not reach the backend. Check that it is running and try again.'
@@ -51,24 +50,12 @@ async function request(path, { body, signal, acceptDegraded = false } = {}) {
   return data
 }
 
-function buildHistory(message, messages) {
-  const history = messages.slice(-historyLimit).map(({ role, text }) => ({
-    role,
-    text: text.slice(0, messageLimit),
-  }))
-  while (history.length && encoder.encode(JSON.stringify({ message, history })).length > bodyLimit) {
-    history.shift()
-  }
-  return history
-}
-
-export const getHealth = (signal) => request('/health', { signal, acceptDegraded: true })
-export const getTools = (signal) => request('/tools', { signal })
-
-export function sendChat(message, messages, signal) {
-  return request('/chat', { body: { message, history: buildHistory(message, messages) }, signal })
-}
-
-export function confirmChatAction(confirmationId, signal) {
-  return request('/chat/confirm', { body: { confirmationId }, signal })
-}
+export const getSession = signal => request('/auth/session', { signal })
+export const signOut = () => request('/auth/logout', { body: {} })
+export const getHealth = signal => request('/health', { signal })
+export const getTools = signal => request('/tools', { signal })
+export const listConversations = (before, signal) => request('/conversations' + (before ? '?before=' + encodeURIComponent(before) : ''), { signal })
+export const getConversation = (id, signal) => request('/conversations/' + id, { signal })
+export const sendChat = (turn, signal) => request('/chat', { body: turn, signal })
+export const chatAction = (operation, threadId, confirmationId, signal) =>
+  request('/chat/' + operation, { body: { threadId, confirmationId }, signal })

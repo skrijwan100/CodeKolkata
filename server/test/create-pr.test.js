@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { octokit } from "../../github-mcp-server/src/config/github.js";
+import { createGithubClient } from "../../github-mcp-server/src/config/github.js";
 import { registerPrTools } from "../../github-mcp-server/src/tools/pr.tools.js";
-import { createApp } from "../src/app.js";
+import { createChatService } from "../src/services/chat.js";
 
 const repo = { owner: "team", repo: "project" };
 const request = { ...repo, title: "Fix login", head: "fix/login" };
@@ -34,11 +33,12 @@ test("create_pr handles default branches, forks, duplicates, and API errors thro
     if (createError) throw createError;
     return { data: { number: 42, html_url: url, title: options.title, draft: options.draft } };
   };
+  const octokit = createGithubClient("test");
   octokit.hook.wrap("request", mockGitHub);
   t.after(() => octokit.hook.remove("request", mockGitHub));
 
   const mcpServer = new McpServer({ name: "pr-regression", version: "1.0.0" });
-  registerPrTools(mcpServer);
+  registerPrTools(mcpServer, octokit);
   const client = new Client({ name: "pr-regression-client", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await mcpServer.connect(serverTransport);
@@ -48,8 +48,7 @@ test("create_pr handles default branches, forks, duplicates, and API errors thro
     await mcpServer.close();
   });
   const { tools } = await client.listTools();
-  const app = createApp({
-    config: { frontendOrigins: new Set() },
+  const chat = createChatService({
     mcp: {
       async getTools() { return tools; },
       callTool(name, args) { return client.callTool({ name, arguments: args }); },
@@ -65,28 +64,13 @@ test("create_pr handles default branches, forks, duplicates, and API errors thro
       },
     },
   });
-  const server = app.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-
-  async function post(path, body) {
-    const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const result = await response.json();
-    assert.equal(response.status, 200, JSON.stringify(result));
-    return result;
-  }
-
   async function create(args) {
     calls.length = 0;
-    const proposal = await post("/api/chat", { message: JSON.stringify(args) });
+    const proposal = await chat.chat(JSON.stringify(args), [], AbortSignal.timeout(5000));
     assert.equal(proposal.status, "confirmation_required");
     assert.equal(proposal.confirmation.tool, "create_pr");
     assert.equal(calls.length, 0);
-    return post("/api/chat/confirm", { confirmationId: proposal.confirmation.id });
+    return chat.confirm(proposal.confirmation.tool, proposal.confirmation.arguments, AbortSignal.timeout(5000));
   }
 
   const success = await create({ ...request, draft: true, body: "Tested the login form." });
